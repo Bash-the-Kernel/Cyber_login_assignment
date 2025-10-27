@@ -536,7 +536,7 @@ def main():
                 current_user = None  # User needs to login again
         
         elif choice == '5':
-            print("\n👋 Goodbye!")
+            print("\n Goodbye!")
             break
         
         else:
