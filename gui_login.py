@@ -341,8 +341,13 @@ class LoginGUI:
         )
         back_btn.pack(fill=tk.X)
 
+        # Add extra padding at bottom for better scrolling
+        bottom_padding = tk.Frame(scrollable_frame, bg=self.colors["white"], height=30)
+        bottom_padding.pack(fill=tk.X)
+
         # Update scroll region when content changes
         def configure_scroll_region(event=None):
+            scrollable_frame.update_idletasks()
             canvas.configure(scrollregion=canvas.bbox("all"))
             # Make canvas width match the window width
             canvas_width = scroll_container.winfo_width() - scrollbar.winfo_width()
@@ -351,6 +356,9 @@ class LoginGUI:
 
         scrollable_frame.bind("<Configure>", configure_scroll_region)
         scroll_container.bind("<Configure>", configure_scroll_region)
+        
+        # Force initial scroll region update
+        self.root.after(100, configure_scroll_region)
 
         # Enable mousewheel scrolling (only when mouse is over canvas)
         def on_mousewheel(event):
