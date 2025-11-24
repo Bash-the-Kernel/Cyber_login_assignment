@@ -5,6 +5,8 @@ A cybersecurity-focused authentication system implementing industry-standard sec
 ## 🚀 Features
 
 - **Secure Authentication**: Argon2id password hashing with configurable parameters
+- **Multi-Factor Authentication (MFA)**: Email-based 2FA with 6-digit verification codes
+- **Password Recovery**: Secure forgot password system with email-based reset tokens
 - **Data Encryption**: AES-256-GCM encryption for sensitive user data (PII)
 - **Account Security**: Account lockout, failed login tracking, session management
 - **Modern GUI**: Clean, responsive interface built with tkinter
@@ -153,6 +155,21 @@ A cybersecurity-focused authentication system implementing industry-standard sec
 4. **Click "CREATE ACCOUNT"**
 5. **Return to login screen and sign in**
 
+### Login Process with MFA
+1. **Enter username and password**
+2. **Click "LOGIN"**
+3. **Check the `emails/` folder** for your MFA code (simulated email)
+4. **Enter the 6-digit code** in the verification dialog
+5. **Click "VERIFY"** to complete login
+
+### Password Recovery
+1. **Click "FORGOT PASSWORD?"** on login screen
+2. **Enter your email address**
+3. **Click "SEND RESET TOKEN"**
+4. **Check the `emails/` folder** for your reset token
+5. **Enter the token and new password**
+6. **Click "RESET PASSWORD"**
+
 ### Password Requirements
 - Minimum 12 characters
 - At least one uppercase letter
@@ -172,6 +189,7 @@ Cyber_login_assignment/
 ├── README.md            # This file
 ├── secure_login.db      # SQLite database (created automatically)
 ├── master.key           # Encryption key (created automatically)
+├── emails/              # Simulated email folder (created automatically)
 └── markdown/            # Additional documentation
     ├── FEATURES_CHECKLIST.md
     ├── GUI_README.md
@@ -194,6 +212,13 @@ The application requires the following Python packages:
 - **Salt generation** for each password
 - **Password strength validation**
 - **Account lockout** after failed attempts
+- **Secure password reset** with time-limited tokens
+
+### Multi-Factor Authentication
+- **Email-based MFA** for enhanced security
+- **6-digit verification codes** with 10-minute expiration
+- **Code regeneration** and resend functionality
+- **Automatic cleanup** of expired codes
 
 ### Data Protection
 - **AES-256-GCM encryption** for PII data
@@ -206,6 +231,8 @@ The application requires the following Python packages:
 - **Audit trail** for login attempts
 - **Session tracking** and management
 - **Account status** monitoring
+- **MFA code storage** with expiration tracking
+- **Password reset token** management
 
 ## 🚨 Troubleshooting
 
@@ -244,6 +271,12 @@ python3 gui_login.py
 #### Database/Key file issues
 - Delete `secure_login.db` and `master.key` to reset (will lose all data)
 - Ensure write permissions in the project directory
+- Clear `emails/` folder if testing email functionality
+
+#### MFA/Email issues
+- Check the `emails/` folder for verification codes and reset tokens
+- Codes expire after 10 minutes, reset tokens after 1 hour
+- Delete old email files if folder becomes cluttered
 
 ### Platform-Specific Notes
 
@@ -262,6 +295,34 @@ python3 gui_login.py
 - Homebrew installation recommended for easier package management
 - Grant terminal permissions if prompted
 
+## 📧 Email System
+
+### Simulated Email Delivery
+The application uses a **local file-based email simulation** system:
+- MFA codes and reset tokens are saved to the `emails/` folder
+- Each "email" is a text file with the recipient, subject, and content
+- **For production**: Replace `_send_email_simulation()` method with actual email API
+
+### Email API Integration
+```python
+# TODO: Replace this method in main.py with your professor's email API
+def _send_email_simulation(self, email, subject, body):
+    """
+    Replace this method with actual email API:
+    
+    # Example integration:
+    import requests
+    response = requests.post('YOUR_PROFESSOR_EMAIL_API_URL', {
+        'to': email,
+        'subject': subject,
+        'body': body,
+        'api_key': 'YOUR_API_KEY'
+    })
+    return response.status_code == 200
+    """
+    # Current simulation code...
+```
+
 ## 📝 Usage Examples
 
 ### Command Line Interface
@@ -279,8 +340,18 @@ success, message = system.signup(
     full_name="John Doe"
 )
 
-# Login
+# Login with MFA
 success, result = system.login("johndoe", "SecurePass123!")
+if result.get('requires_mfa'):
+    # Check emails/ folder for MFA code
+    mfa_code = input("Enter MFA code: ")
+    success, result = system.login("johndoe", "SecurePass123!", mfa_code=mfa_code)
+
+# Password reset
+system.initiate_password_reset("john@example.com")
+# Check emails/ folder for reset token
+reset_token = input("Enter reset token: ")
+system.reset_password_with_token("john@example.com", reset_token, "NewPassword123!")
 ```
 
 ### GUI Application

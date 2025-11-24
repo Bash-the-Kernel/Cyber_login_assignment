@@ -99,6 +99,33 @@ class SecureLoginSystem:
             )
         ''')
         
+        # MFA codes table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS mfa_codes (
+                code_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                code_hash TEXT NOT NULL,
+                code_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used INTEGER DEFAULT 0,
+                FOREIGN KEY (user_id) REFERENCES users(user_id)
+            )
+        ''')
+        
+        # Password reset tokens table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                token_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used INTEGER DEFAULT 0,
+                FOREIGN KEY (user_id) REFERENCES users(user_id)
+            )
+        ''')
+        
         conn.commit()
         conn.close()
     
@@ -231,7 +258,7 @@ class SecureLoginSystem:
         finally:
             conn.close()
     
-    def login(self, username, password, ip_address='127.0.0.1'):
+    def login(self, username, password, ip_address='127.0.0.1', mfa_code=None):
         """Authenticate user with rate limiting and lockout"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
@@ -276,7 +303,29 @@ class SecureLoginSystem:
                             (new_hash, user[0])
                         )
                     
-                    # Successful login
+                    # Check if MFA is required
+                    if not mfa_code:
+                        # Generate and send MFA code
+                        conn.commit()  # Commit password verification first
+                        conn.close()
+                        
+                        mfa_success, mfa_message = self.generate_mfa_code(user[0], 'login')
+                        if mfa_success:
+                            return True, {
+                                'message': 'MFA code sent. Please check your email.',
+                                'requires_mfa': True,
+                                'user_id': user[0]
+                            }
+                        else:
+                            return False, f"Failed to send MFA code: {mfa_message}"
+                    else:
+                        # Verify MFA code
+                        mfa_valid, mfa_msg = self.verify_mfa_code(user[0], mfa_code, 'login')
+                        if not mfa_valid:
+                            conn.commit()
+                            return False, mfa_msg
+                    
+                    # Successful login (with MFA if required)
                     cursor.execute('''
                         UPDATE users 
                         SET failed_login_attempts = 0, lockout_until = NULL, 
@@ -442,6 +491,228 @@ class SecureLoginSystem:
         except Exception as e:
             conn.rollback()
             return False, f"Password change failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def _send_email_simulation(self, email, subject, body):
+        """Simulate email sending by writing to local files
+        TODO: Replace with actual email API provided by professor
+        """
+        # Create emails directory if it doesn't exist
+        os.makedirs('emails', exist_ok=True)
+        
+        # Generate filename based on email and timestamp
+        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        filename = f"emails/{email.replace('@', '_at_').replace('.', '_')}_{timestamp}.txt"
+        
+        with open(filename, 'w') as f:
+            f.write(f"To: {email}\n")
+            f.write(f"Subject: {subject}\n")
+            f.write(f"Time: {datetime.utcnow().isoformat()}\n")
+            f.write("\n" + body)
+        
+        print(f"[EMAIL SIMULATION] Email saved to: {filename}")
+        return True
+    
+    def generate_mfa_code(self, user_id, code_type='login'):
+        """Generate MFA code for user"""
+        # Generate 6-digit code
+        code = f"{secrets.randbelow(1000000):06d}"
+        code_hash = hashlib.sha256(code.encode()).hexdigest()
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Get user email for sending code
+            cursor.execute('SELECT encrypted_email FROM users WHERE user_id = ?', (user_id,))
+            result = cursor.fetchone()
+            if not result:
+                return False, "User not found"
+            
+            email = self._decrypt_data(result[0])
+            
+            # Clean up old codes
+            cursor.execute('DELETE FROM mfa_codes WHERE user_id = ? AND code_type = ?', 
+                          (user_id, code_type))
+            
+            # Store new code
+            code_id = secrets.token_urlsafe(16)
+            now = datetime.utcnow()
+            expires_at = now + timedelta(minutes=10)  # Code expires in 10 minutes
+            
+            cursor.execute('''
+                INSERT INTO mfa_codes 
+                (code_id, user_id, code_hash, code_type, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (code_id, user_id, code_hash, code_type, now.isoformat(), expires_at.isoformat()))
+            
+            # Send email with code
+            subject = f"Your {code_type.title()} Verification Code"
+            body = f"""Your verification code is: {code}
+
+This code will expire in 10 minutes.
+If you didn't request this code, please ignore this email.
+
+For security, never share this code with anyone."""
+            
+            self._send_email_simulation(email, subject, body)
+            
+            conn.commit()
+            return True, f"Verification code sent to {email[:3]}***{email.split('@')[1]}"
+        
+        except Exception as e:
+            conn.rollback()
+            return False, f"Failed to generate MFA code: {str(e)}"
+        finally:
+            conn.close()
+    
+    def verify_mfa_code(self, user_id, code, code_type='login'):
+        """Verify MFA code"""
+        code_hash = hashlib.sha256(code.encode()).hexdigest()
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Find valid code
+            cursor.execute('''
+                SELECT code_id, expires_at FROM mfa_codes 
+                WHERE user_id = ? AND code_hash = ? AND code_type = ? AND used = 0
+            ''', (user_id, code_hash, code_type))
+            
+            result = cursor.fetchone()
+            if not result:
+                return False, "Invalid or expired verification code"
+            
+            # Check if code is expired
+            expires_at = datetime.fromisoformat(result[1])
+            if datetime.utcnow() > expires_at:
+                return False, "Verification code has expired"
+            
+            # Mark code as used
+            cursor.execute('UPDATE mfa_codes SET used = 1 WHERE code_id = ?', (result[0],))
+            
+            conn.commit()
+            return True, "Code verified successfully"
+        
+        except Exception as e:
+            conn.rollback()
+            return False, f"Code verification failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def initiate_password_reset(self, email):
+        """Initiate password reset process"""
+        email_hash = self._hash_email(email)
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Find user by email
+            cursor.execute('SELECT user_id FROM users WHERE email_hash = ?', (email_hash,))
+            result = cursor.fetchone()
+            
+            if not result:
+                # Don't reveal if email exists - security best practice
+                return True, "If this email is registered, you will receive reset instructions"
+            
+            user_id = result[0]
+            
+            # Clean up old tokens
+            cursor.execute('DELETE FROM password_reset_tokens WHERE user_id = ?', (user_id,))
+            
+            # Generate reset token
+            reset_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(reset_token.encode()).hexdigest()
+            
+            token_id = secrets.token_urlsafe(16)
+            now = datetime.utcnow()
+            expires_at = now + timedelta(hours=1)  # Token expires in 1 hour
+            
+            cursor.execute('''
+                INSERT INTO password_reset_tokens 
+                (token_id, user_id, token_hash, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (token_id, user_id, token_hash, now.isoformat(), expires_at.isoformat()))
+            
+            # Send reset email
+            subject = "Password Reset Request"
+            body = f"""You have requested a password reset.
+
+Your reset token is: {reset_token}
+
+This token will expire in 1 hour.
+If you didn't request this reset, please ignore this email.
+
+For security, never share this token with anyone."""
+            
+            self._send_email_simulation(email, subject, body)
+            
+            conn.commit()
+            return True, "If this email is registered, you will receive reset instructions"
+        
+        except Exception as e:
+            conn.rollback()
+            return False, f"Password reset failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def reset_password_with_token(self, email, reset_token, new_password):
+        """Reset password using reset token"""
+        # Validate new password
+        valid, msg = self._validate_password_strength(new_password)
+        if not valid:
+            return False, msg
+        
+        email_hash = self._hash_email(email)
+        token_hash = hashlib.sha256(reset_token.encode()).hexdigest()
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Find user and valid token
+            cursor.execute('''
+                SELECT u.user_id, prt.token_id, prt.expires_at 
+                FROM users u
+                JOIN password_reset_tokens prt ON u.user_id = prt.user_id
+                WHERE u.email_hash = ? AND prt.token_hash = ? AND prt.used = 0
+            ''', (email_hash, token_hash))
+            
+            result = cursor.fetchone()
+            if not result:
+                return False, "Invalid or expired reset token"
+            
+            user_id, token_id, expires_at = result
+            
+            # Check if token is expired
+            if datetime.utcnow() > datetime.fromisoformat(expires_at):
+                return False, "Reset token has expired"
+            
+            # Hash new password
+            new_hash = ph.hash(new_password)
+            
+            # Update password
+            cursor.execute('''
+                UPDATE users 
+                SET password_hash = ?, updated_at = ?, failed_login_attempts = 0, lockout_until = NULL
+                WHERE user_id = ?
+            ''', (new_hash, datetime.utcnow().isoformat(), user_id))
+            
+            # Mark token as used
+            cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE token_id = ?', (token_id,))
+            
+            # Invalidate all sessions
+            cursor.execute('DELETE FROM sessions WHERE user_id = ?', (user_id,))
+            
+            conn.commit()
+            return True, "Password reset successfully. Please login with your new password."
+        
+        except Exception as e:
+            conn.rollback()
+            return False, f"Password reset failed: {str(e)}"
         finally:
             conn.close()
 

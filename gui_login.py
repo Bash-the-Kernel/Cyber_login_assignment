@@ -188,7 +188,18 @@ class LoginGUI:
             command=self.show_signup_screen,
             height=2,
         )
-        signup_btn.pack(fill=tk.X)
+        signup_btn.pack(fill=tk.X, pady=(0, 10))
+        
+        # Forgot password button
+        forgot_btn = ModernButton(
+            buttons_frame,
+            text="FORGOT PASSWORD?",
+            bg=self.colors["warning"],
+            fg=self.colors["dark"],
+            command=self.show_forgot_password,
+            height=1,
+        )
+        forgot_btn.pack(fill=tk.X)
 
         # Footer info
         info_label = tk.Label(
@@ -212,10 +223,14 @@ class LoginGUI:
         success, result = self.system.login(username, password)
 
         if success:
-            self.current_user = result["user_id"]
-            self.session_token = result["session_token"]
-            messagebox.showinfo("Success", result["message"])
-            self.show_dashboard()
+            if result.get('requires_mfa'):
+                # Show MFA verification dialog
+                self.show_mfa_verification(username, password, result['user_id'])
+            else:
+                self.current_user = result["user_id"]
+                self.session_token = result["session_token"]
+                messagebox.showinfo("Success", result["message"])
+                self.show_dashboard()
         else:
             messagebox.showerror("Login Failed", result)
             self.login_password.delete(0, tk.END)
@@ -714,6 +729,264 @@ class LoginGUI:
         )
         cancel_btn.pack(fill=tk.X)
 
+    def show_mfa_verification(self, username, password, user_id):
+        """Show MFA code verification dialog"""
+        mfa_window = tk.Toplevel(self.root)
+        mfa_window.title("Multi-Factor Authentication")
+        mfa_window.geometry("400x300")
+        mfa_window.resizable(False, False)
+        mfa_window.configure(bg=self.colors["light"])
+        
+        # Make it modal
+        mfa_window.transient(self.root)
+        mfa_window.grab_set()
+        
+        # Header
+        header = tk.Frame(mfa_window, bg=self.colors["primary"], height=60)
+        header.pack(fill=tk.X)
+        header.pack_propagate(False)
+        
+        header_label = tk.Label(
+            header,
+            text="🔐 Verification Required",
+            font=("Segoe UI", 16, "bold"),
+            bg=self.colors["primary"],
+            fg=self.colors["white"],
+        )
+        header_label.pack(pady=15)
+        
+        # Content frame
+        content = tk.Frame(mfa_window, bg=self.colors["white"])
+        content.pack(expand=True, fill=tk.BOTH, padx=20, pady=20)
+        
+        # Info message
+        info = tk.Label(
+            content,
+            text="A verification code has been sent to your email.\nPlease enter the 6-digit code below:",
+            font=("Segoe UI", 10),
+            bg=self.colors["white"],
+            fg=self.colors["gray"],
+            justify=tk.CENTER,
+        )
+        info.pack(pady=(10, 20))
+        
+        # Code entry
+        code_label = tk.Label(
+            content,
+            text="Verification Code:",
+            font=("Segoe UI", 11, "bold"),
+            bg=self.colors["white"],
+            fg=self.colors["dark"],
+        )
+        code_label.pack()
+        
+        code_entry = tk.Entry(
+            content,
+            font=("Segoe UI", 14),
+            justify=tk.CENTER,
+            width=10,
+        )
+        code_entry.pack(pady=10, ipady=5)
+        code_entry.focus()
+        
+        # Buttons frame
+        buttons_frame = tk.Frame(content, bg=self.colors["white"])
+        buttons_frame.pack(pady=20, fill=tk.X)
+        
+        def verify_code():
+            code = code_entry.get().strip()
+            if not code:
+                messagebox.showerror("Error", "Please enter the verification code")
+                return
+            
+            success, result = self.system.login(username, password, mfa_code=code)
+            
+            if success:
+                self.current_user = result["user_id"]
+                self.session_token = result["session_token"]
+                mfa_window.destroy()
+                messagebox.showinfo("Success", "Login successful!")
+                self.show_dashboard()
+            else:
+                messagebox.showerror("Verification Failed", result)
+                code_entry.delete(0, tk.END)
+        
+        def resend_code():
+            success, message = self.system.generate_mfa_code(user_id, 'login')
+            if success:
+                messagebox.showinfo("Code Sent", message)
+            else:
+                messagebox.showerror("Error", message)
+        
+        # Verify button
+        verify_btn = ModernButton(
+            buttons_frame,
+            text="VERIFY",
+            bg=self.colors["success"],
+            fg=self.colors["white"],
+            command=verify_code,
+            height=2,
+        )
+        verify_btn.pack(fill=tk.X, pady=(0, 8))
+        
+        # Resend button
+        resend_btn = ModernButton(
+            buttons_frame,
+            text="RESEND CODE",
+            bg=self.colors["warning"],
+            fg=self.colors["dark"],
+            command=resend_code,
+            height=1,
+        )
+        resend_btn.pack(fill=tk.X, pady=(0, 8))
+        
+        # Cancel button
+        cancel_btn = ModernButton(
+            buttons_frame,
+            text="CANCEL",
+            bg=self.colors["gray"],
+            fg=self.colors["white"],
+            command=mfa_window.destroy,
+            height=1,
+        )
+        cancel_btn.pack(fill=tk.X)
+        
+        # Bind Enter key
+        code_entry.bind("<Return>", lambda e: verify_code())
+    
+    def show_forgot_password(self):
+        """Show forgot password dialog"""
+        forgot_window = tk.Toplevel(self.root)
+        forgot_window.title("Forgot Password")
+        forgot_window.geometry("450x350")
+        forgot_window.resizable(False, False)
+        forgot_window.configure(bg=self.colors["light"])
+        
+        # Make it modal
+        forgot_window.transient(self.root)
+        forgot_window.grab_set()
+        
+        # Header
+        header = tk.Frame(forgot_window, bg=self.colors["warning"], height=60)
+        header.pack(fill=tk.X)
+        header.pack_propagate(False)
+        
+        header_label = tk.Label(
+            header,
+            text="🔑 Reset Password",
+            font=("Segoe UI", 16, "bold"),
+            bg=self.colors["warning"],
+            fg=self.colors["dark"],
+        )
+        header_label.pack(pady=15)
+        
+        # Content frame
+        content = tk.Frame(forgot_window, bg=self.colors["white"])
+        content.pack(expand=True, fill=tk.BOTH, padx=20, pady=20)
+        content.columnconfigure(0, weight=1)
+        
+        # Step 1: Email entry
+        step1_frame = tk.Frame(content, bg=self.colors["white"])
+        step1_frame.pack(fill=tk.X, pady=10)
+        step1_frame.columnconfigure(0, weight=1)
+        
+        info1 = tk.Label(
+            step1_frame,
+            text="Enter your email address to receive a reset token:",
+            font=("Segoe UI", 10),
+            bg=self.colors["white"],
+            fg=self.colors["gray"],
+        )
+        info1.grid(row=0, column=0, sticky="w", pady=(0, 10))
+        
+        email_entry = self.create_labeled_entry(step1_frame, "Email Address", row=1)
+        
+        send_btn = ModernButton(
+            step1_frame,
+            text="SEND RESET TOKEN",
+            bg=self.colors["primary"],
+            fg=self.colors["white"],
+            height=2,
+        )
+        send_btn.grid(row=3, column=0, sticky="ew", pady=10)
+        
+        # Step 2: Token and new password (initially hidden)
+        step2_frame = tk.Frame(content, bg=self.colors["white"])
+        step2_frame.columnconfigure(0, weight=1)
+        
+        info2 = tk.Label(
+            step2_frame,
+            text="Enter the reset token from your email and your new password:",
+            font=("Segoe UI", 10),
+            bg=self.colors["white"],
+            fg=self.colors["gray"],
+        )
+        info2.grid(row=0, column=0, sticky="w", pady=(0, 10))
+        
+        token_entry = self.create_labeled_entry(step2_frame, "Reset Token", row=1)
+        new_pwd_entry = self.create_labeled_entry(step2_frame, "New Password", show="•", row=3)
+        confirm_pwd_entry = self.create_labeled_entry(step2_frame, "Confirm New Password", show="•", row=5)
+        
+        reset_btn = ModernButton(
+            step2_frame,
+            text="RESET PASSWORD",
+            bg=self.colors["success"],
+            fg=self.colors["white"],
+            height=2,
+        )
+        reset_btn.grid(row=7, column=0, sticky="ew", pady=10)
+        
+        def send_reset_token():
+            email = email_entry.get().strip()
+            if not email:
+                messagebox.showerror("Error", "Please enter your email address")
+                return
+            
+            success, message = self.system.initiate_password_reset(email)
+            messagebox.showinfo("Reset Token", message)
+            
+            if success:
+                # Show step 2
+                step2_frame.pack(fill=tk.X, pady=10)
+                send_btn.configure(state="disabled")
+        
+        def reset_password():
+            email = email_entry.get().strip()
+            token = token_entry.get().strip()
+            new_password = new_pwd_entry.get().strip()
+            confirm_password = confirm_pwd_entry.get().strip()
+            
+            if not all([email, token, new_password, confirm_password]):
+                messagebox.showerror("Error", "Please fill in all fields")
+                return
+            
+            if new_password != confirm_password:
+                messagebox.showerror("Error", "Passwords do not match")
+                return
+            
+            success, message = self.system.reset_password_with_token(email, token, new_password)
+            
+            if success:
+                messagebox.showinfo("Success", message)
+                forgot_window.destroy()
+            else:
+                messagebox.showerror("Error", message)
+        
+        send_btn.configure(command=send_reset_token)
+        reset_btn.configure(command=reset_password)
+        
+        # Close button
+        close_btn = ModernButton(
+            forgot_window,
+            text="CLOSE",
+            bg=self.colors["gray"],
+            fg=self.colors["white"],
+            command=forgot_window.destroy,
+            width=15,
+            height=1,
+        )
+        close_btn.pack(pady=(0, 20))
+    
     def handle_logout(self):
         """Handle logout"""
         self.current_user = None
