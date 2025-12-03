@@ -14,6 +14,7 @@ from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import re
 import base64
+import requests
 
 # Initialize password hasher with Argon2id
 ph = PasswordHasher(
@@ -309,18 +310,36 @@ class SecureLoginSystem:
                         conn.commit()  # Commit password verification first
                         conn.close()
                         
-                        mfa_success, mfa_message = self.generate_mfa_code(user[0], 'login')
+                        # Try SMS first if phone available, fallback to email
+                        cursor_temp = sqlite3.connect(self.db_path).cursor()
+                        cursor_temp.execute('SELECT encrypted_phone FROM users WHERE user_id = ?', (user[0],))
+                        phone_result = cursor_temp.fetchone()
+                        cursor_temp.connection.close()
+                        
+                        has_phone = phone_result and phone_result[0]
+                        mfa_method = 'sms' if has_phone else 'email'
+                        
+                        mfa_success, mfa_message = self.generate_mfa_code(user[0], 'login', mfa_method)
                         if mfa_success:
                             return True, {
-                                'message': 'MFA code sent. Please check your email.',
+                                'message': mfa_message,
                                 'requires_mfa': True,
+                                'mfa_method': mfa_method,
                                 'user_id': user[0]
                             }
                         else:
                             return False, f"Failed to send MFA code: {mfa_message}"
                     else:
-                        # Verify MFA code
-                        mfa_valid, mfa_msg = self.verify_mfa_code(user[0], mfa_code, 'login')
+                        # Verify MFA code (determine method based on user data)
+                        cursor_temp = sqlite3.connect(self.db_path).cursor()
+                        cursor_temp.execute('SELECT encrypted_phone FROM users WHERE user_id = ?', (user[0],))
+                        phone_result = cursor_temp.fetchone()
+                        cursor_temp.connection.close()
+                        
+                        has_phone = phone_result and phone_result[0]
+                        mfa_method = 'sms' if has_phone else 'email'
+                        
+                        mfa_valid, mfa_msg = self.verify_mfa_code(user[0], mfa_code, 'login', mfa_method)
                         if not mfa_valid:
                             conn.commit()
                             return False, mfa_msg
@@ -514,8 +533,56 @@ class SecureLoginSystem:
         print(f"[EMAIL SIMULATION] Email saved to: {filename}")
         return True
     
-    def generate_mfa_code(self, user_id, code_type='login'):
-        """Generate MFA code for user"""
+    def generate_mfa_code(self, user_id, code_type='login', mfa_method='email'):
+        """Generate MFA code for user (email or SMS)"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Get user data
+            cursor.execute('SELECT encrypted_email, encrypted_phone FROM users WHERE user_id = ?', (user_id,))
+            result = cursor.fetchone()
+            if not result:
+                return False, "User not found"
+            
+            email = self._decrypt_data(result[0])
+            phone = self._decrypt_data(result[1]) if result[1] else None
+            
+            if mfa_method == 'sms':
+                if not phone:
+                    return False, "No phone number registered for SMS MFA"
+                return self._send_sms_mfa(phone)
+            else:
+                # Email MFA (existing functionality)
+                return self._send_email_mfa(user_id, email, code_type)
+        
+        except Exception as e:
+            return False, f"Failed to generate MFA code: {str(e)}"
+        finally:
+            conn.close()
+    
+    def _send_sms_mfa(self, phone):
+        """Send SMS MFA code using professor's API"""
+        try:
+            # Clean phone number (remove any formatting)
+            clean_phone = re.sub(r'[^0-9]', '', phone)
+            
+            # Call SMS setup API
+            setup_url = f"https://wa-ocu-mfa-fre6d6guhve2afcw.centralus-01.azurewebsites.net/mfa/setup/sms/{clean_phone}"
+            response = requests.get(setup_url, timeout=10)
+            
+            if response.status_code == 200:
+                return True, f"SMS verification code sent to {phone[:3]}***{phone[-4:]}"
+            else:
+                return False, f"Failed to send SMS: HTTP {response.status_code}"
+        
+        except requests.RequestException as e:
+            return False, f"SMS service error: {str(e)}"
+        except Exception as e:
+            return False, f"Failed to send SMS: {str(e)}"
+    
+    def _send_email_mfa(self, user_id, email, code_type):
+        """Send email MFA code (existing functionality)"""
         # Generate 6-digit code
         code = f"{secrets.randbelow(1000000):06d}"
         code_hash = hashlib.sha256(code.encode()).hexdigest()
@@ -524,14 +591,6 @@ class SecureLoginSystem:
         cursor = conn.cursor()
         
         try:
-            # Get user email for sending code
-            cursor.execute('SELECT encrypted_email FROM users WHERE user_id = ?', (user_id,))
-            result = cursor.fetchone()
-            if not result:
-                return False, "User not found"
-            
-            email = self._decrypt_data(result[0])
-            
             # Clean up old codes
             cursor.execute('DELETE FROM mfa_codes WHERE user_id = ? AND code_type = ?', 
                           (user_id, code_type))
@@ -563,12 +622,60 @@ For security, never share this code with anyone."""
         
         except Exception as e:
             conn.rollback()
-            return False, f"Failed to generate MFA code: {str(e)}"
+            return False, f"Failed to generate email MFA code: {str(e)}"
         finally:
             conn.close()
     
-    def verify_mfa_code(self, user_id, code, code_type='login'):
-        """Verify MFA code"""
+    def verify_mfa_code(self, user_id, code, code_type='login', mfa_method='email'):
+        """Verify MFA code (email or SMS)"""
+        if mfa_method == 'sms':
+            return self._verify_sms_mfa(user_id, code)
+        else:
+            return self._verify_email_mfa(user_id, code, code_type)
+    
+    def _verify_sms_mfa(self, user_id, code):
+        """Verify SMS MFA code using professor's API"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Get user phone
+            cursor.execute('SELECT encrypted_phone FROM users WHERE user_id = ?', (user_id,))
+            result = cursor.fetchone()
+            if not result or not result[0]:
+                return False, "No phone number found"
+            
+            phone = self._decrypt_data(result[0])
+            clean_phone = re.sub(r'[^0-9]', '', phone)
+            
+            # Verify code with API
+            verify_url = "https://wa-ocu-mfa-fre6d6guhve2afcw.centralus-01.azurewebsites.net/mfa/verify/sms"
+            payload = {
+                "id": clean_phone,
+                "code": code
+            }
+            
+            response = requests.post(verify_url, json=payload, timeout=10)
+            
+            if response.status_code == 200:
+                # Check if verification was successful
+                result_text = response.text.strip().lower()
+                if result_text == 'true':
+                    return True, "SMS code verified successfully"
+                else:
+                    return False, "Invalid SMS verification code"
+            else:
+                return False, f"SMS verification failed: HTTP {response.status_code}"
+        
+        except requests.RequestException as e:
+            return False, f"SMS verification service error: {str(e)}"
+        except Exception as e:
+            return False, f"SMS verification failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def _verify_email_mfa(self, user_id, code, code_type):
+        """Verify email MFA code (existing functionality)"""
         code_hash = hashlib.sha256(code.encode()).hexdigest()
         
         conn = sqlite3.connect(self.db_path)
@@ -594,16 +701,16 @@ For security, never share this code with anyone."""
             cursor.execute('UPDATE mfa_codes SET used = 1 WHERE code_id = ?', (result[0],))
             
             conn.commit()
-            return True, "Code verified successfully"
+            return True, "Email code verified successfully"
         
         except Exception as e:
             conn.rollback()
-            return False, f"Code verification failed: {str(e)}"
+            return False, f"Email code verification failed: {str(e)}"
         finally:
             conn.close()
     
-    def initiate_password_reset(self, email):
-        """Initiate password reset process"""
+    def initiate_password_reset(self, email, reset_method='auto'):
+        """Initiate password reset process (SMS or email)"""
         email_hash = self._hash_email(email)
         
         conn = sqlite3.connect(self.db_path)
@@ -611,15 +718,58 @@ For security, never share this code with anyone."""
         
         try:
             # Find user by email
-            cursor.execute('SELECT user_id FROM users WHERE email_hash = ?', (email_hash,))
+            cursor.execute('SELECT user_id, encrypted_phone FROM users WHERE email_hash = ?', (email_hash,))
             result = cursor.fetchone()
             
             if not result:
                 # Don't reveal if email exists - security best practice
                 return True, "If this email is registered, you will receive reset instructions"
             
-            user_id = result[0]
+            user_id, encrypted_phone = result
+            phone = self._decrypt_data(encrypted_phone) if encrypted_phone else None
             
+            # Determine reset method
+            if reset_method == 'auto':
+                reset_method = 'sms' if phone else 'email'
+            elif reset_method == 'sms' and not phone:
+                return False, "No phone number registered for SMS reset"
+            
+            if reset_method == 'sms':
+                return self._send_sms_password_reset(phone)
+            else:
+                return self._send_email_password_reset(user_id, email)
+        
+        except Exception as e:
+            return False, f"Password reset failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def _send_sms_password_reset(self, phone):
+        """Send SMS password reset code using professor's API"""
+        try:
+            # Clean phone number
+            clean_phone = re.sub(r'[^0-9]', '', phone)
+            
+            # Call SMS setup API for password reset
+            setup_url = f"https://wa-ocu-mfa-fre6d6guhve2afcw.centralus-01.azurewebsites.net/mfa/setup/sms/{clean_phone}"
+            response = requests.get(setup_url, timeout=10)
+            
+            if response.status_code == 200:
+                return True, f"Password reset code sent to {phone[:3]}***{phone[-4:]}"
+            else:
+                return False, f"Failed to send SMS reset code: HTTP {response.status_code}"
+        
+        except requests.RequestException as e:
+            return False, f"SMS service error: {str(e)}"
+        except Exception as e:
+            return False, f"Failed to send SMS reset code: {str(e)}"
+    
+    def _send_email_password_reset(self, user_id, email):
+        """Send email password reset token (existing functionality)"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
             # Clean up old tokens
             cursor.execute('DELETE FROM password_reset_tokens WHERE user_id = ?', (user_id,))
             
@@ -655,41 +805,44 @@ For security, never share this token with anyone."""
         
         except Exception as e:
             conn.rollback()
-            return False, f"Password reset failed: {str(e)}"
+            return False, f"Email password reset failed: {str(e)}"
         finally:
             conn.close()
     
-    def reset_password_with_token(self, email, reset_token, new_password):
-        """Reset password using reset token"""
+    def reset_password_with_code(self, email, reset_code, new_password, reset_method='auto'):
+        """Reset password using SMS code or email token"""
         # Validate new password
         valid, msg = self._validate_password_strength(new_password)
         if not valid:
             return False, msg
         
         email_hash = self._hash_email(email)
-        token_hash = hashlib.sha256(reset_token.encode()).hexdigest()
         
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         
         try:
-            # Find user and valid token
-            cursor.execute('''
-                SELECT u.user_id, prt.token_id, prt.expires_at 
-                FROM users u
-                JOIN password_reset_tokens prt ON u.user_id = prt.user_id
-                WHERE u.email_hash = ? AND prt.token_hash = ? AND prt.used = 0
-            ''', (email_hash, token_hash))
-            
+            # Find user
+            cursor.execute('SELECT user_id, encrypted_phone FROM users WHERE email_hash = ?', (email_hash,))
             result = cursor.fetchone()
             if not result:
-                return False, "Invalid or expired reset token"
+                return False, "User not found"
             
-            user_id, token_id, expires_at = result
+            user_id, encrypted_phone = result
+            phone = self._decrypt_data(encrypted_phone) if encrypted_phone else None
             
-            # Check if token is expired
-            if datetime.utcnow() > datetime.fromisoformat(expires_at):
-                return False, "Reset token has expired"
+            # Determine reset method
+            if reset_method == 'auto':
+                reset_method = 'sms' if phone else 'email'
+            
+            # Verify reset code
+            if reset_method == 'sms':
+                code_valid, msg = self._verify_sms_reset_code(phone, reset_code)
+            else:
+                code_valid, msg = self._verify_email_reset_token(user_id, reset_code)
+            
+            if not code_valid:
+                return False, msg
             
             # Hash new password
             new_hash = ph.hash(new_password)
@@ -701,8 +854,9 @@ For security, never share this token with anyone."""
                 WHERE user_id = ?
             ''', (new_hash, datetime.utcnow().isoformat(), user_id))
             
-            # Mark token as used
-            cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE token_id = ?', (token_id,))
+            # Clean up reset tokens if email method
+            if reset_method == 'email':
+                cursor.execute('UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?', (user_id,))
             
             # Invalidate all sessions
             cursor.execute('DELETE FROM sessions WHERE user_id = ?', (user_id,))
@@ -715,6 +869,121 @@ For security, never share this token with anyone."""
             return False, f"Password reset failed: {str(e)}"
         finally:
             conn.close()
+    
+    def _verify_sms_reset_code(self, phone, code):
+        """Verify SMS password reset code using professor's API"""
+        try:
+            clean_phone = re.sub(r'[^0-9]', '', phone)
+            
+            # Verify code with API
+            verify_url = "https://wa-ocu-mfa-fre6d6guhve2afcw.centralus-01.azurewebsites.net/mfa/verify/sms"
+            payload = {
+                "id": clean_phone,
+                "code": code
+            }
+            
+            response = requests.post(verify_url, json=payload, timeout=10)
+            
+            if response.status_code == 200:
+                result_text = response.text.strip().lower()
+                if result_text == 'true':
+                    return True, "SMS reset code verified successfully"
+                else:
+                    return False, "Invalid SMS reset code"
+            else:
+                return False, f"SMS verification failed: HTTP {response.status_code}"
+        
+        except requests.RequestException as e:
+            return False, f"SMS verification service error: {str(e)}"
+        except Exception as e:
+            return False, f"SMS verification failed: {str(e)}"
+    
+    def _verify_email_reset_token(self, user_id, reset_token):
+        """Verify email reset token (existing functionality)"""
+        token_hash = hashlib.sha256(reset_token.encode()).hexdigest()
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Find valid token
+            cursor.execute('''
+                SELECT token_id, expires_at FROM password_reset_tokens 
+                WHERE user_id = ? AND token_hash = ? AND used = 0
+            ''', (user_id, token_hash))
+            
+            result = cursor.fetchone()
+            if not result:
+                return False, "Invalid or expired reset token"
+            
+            # Check if token is expired
+            expires_at = datetime.fromisoformat(result[1])
+            if datetime.utcnow() > expires_at:
+                return False, "Reset token has expired"
+            
+            return True, "Email reset token verified successfully"
+        
+        except Exception as e:
+            return False, f"Email token verification failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    def _reset_password_by_phone(self, phone, new_password):
+        """Reset password using phone number (after SMS verification)"""
+        # Validate new password
+        valid, msg = self._validate_password_strength(new_password)
+        if not valid:
+            return False, msg
+        
+        clean_phone = re.sub(r'[^0-9]', '', phone)
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        try:
+            # Find user by phone number
+            cursor.execute('SELECT user_id FROM users WHERE encrypted_phone IS NOT NULL')
+            users = cursor.fetchall()
+            
+            user_id = None
+            for (uid,) in users:
+                cursor.execute('SELECT encrypted_phone FROM users WHERE user_id = ?', (uid,))
+                result = cursor.fetchone()
+                if result and result[0]:
+                    stored_phone = self._decrypt_data(result[0])
+                    if stored_phone and re.sub(r'[^0-9]', '', stored_phone) == clean_phone:
+                        user_id = uid
+                        break
+            
+            if not user_id:
+                return False, "Phone number not found"
+            
+            # Hash new password
+            new_hash = ph.hash(new_password)
+            
+            # Update password
+            cursor.execute('''
+                UPDATE users 
+                SET password_hash = ?, updated_at = ?, failed_login_attempts = 0, lockout_until = NULL
+                WHERE user_id = ?
+            ''', (new_hash, datetime.utcnow().isoformat(), user_id))
+            
+            # Invalidate all sessions
+            cursor.execute('DELETE FROM sessions WHERE user_id = ?', (user_id,))
+            
+            conn.commit()
+            return True, "Password reset successfully. Please login with your new password."
+        
+        except Exception as e:
+            conn.rollback()
+            return False, f"Password reset failed: {str(e)}"
+        finally:
+            conn.close()
+    
+    # Keep backward compatibility
+    def reset_password_with_token(self, email, reset_token, new_password):
+        """Legacy method for backward compatibility"""
+        return self.reset_password_with_code(email, reset_token, new_password, 'email')
 
 
 # Demo/Testing Functions

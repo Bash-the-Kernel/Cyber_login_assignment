@@ -126,7 +126,7 @@ class LoginGUI:
         login_frame = tk.Frame(
             main_frame, bg=self.colors["white"], relief=tk.RAISED, borderwidth=2
         )
-        login_frame.place(relx=0.5, rely=0.5, anchor="center", width=400, height=420)
+        login_frame.place(relx=0.5, rely=0.5, anchor="center", width=400, height=460)
 
         # Title
         title = tk.Label(
@@ -225,7 +225,8 @@ class LoginGUI:
         if success:
             if result.get('requires_mfa'):
                 # Show MFA verification dialog
-                self.show_mfa_verification(username, password, result['user_id'])
+                mfa_method = result.get('mfa_method', 'email')
+                self.show_mfa_verification(username, password, result['user_id'], mfa_method)
             else:
                 self.current_user = result["user_id"]
                 self.session_token = result["session_token"]
@@ -729,11 +730,11 @@ class LoginGUI:
         )
         cancel_btn.pack(fill=tk.X)
 
-    def show_mfa_verification(self, username, password, user_id):
+    def show_mfa_verification(self, username, password, user_id, mfa_method='email'):
         """Show MFA code verification dialog"""
         mfa_window = tk.Toplevel(self.root)
         mfa_window.title("Multi-Factor Authentication")
-        mfa_window.geometry("400x300")
+        mfa_window.geometry("400x320")
         mfa_window.resizable(False, False)
         mfa_window.configure(bg=self.colors["light"])
         
@@ -760,9 +761,10 @@ class LoginGUI:
         content.pack(expand=True, fill=tk.BOTH, padx=20, pady=20)
         
         # Info message
+        method_text = "SMS" if mfa_method == 'sms' else "email"
         info = tk.Label(
             content,
-            text="A verification code has been sent to your email.\nPlease enter the 6-digit code below:",
+            text=f"A verification code has been sent to your {method_text}.\nPlease enter the 6-digit code below:",
             font=("Segoe UI", 10),
             bg=self.colors["white"],
             fg=self.colors["gray"],
@@ -812,7 +814,7 @@ class LoginGUI:
                 code_entry.delete(0, tk.END)
         
         def resend_code():
-            success, message = self.system.generate_mfa_code(user_id, 'login')
+            success, message = self.system.generate_mfa_code(user_id, 'login', mfa_method)
             if success:
                 messagebox.showinfo("Code Sent", message)
             else:
@@ -858,7 +860,7 @@ class LoginGUI:
         """Show forgot password dialog"""
         forgot_window = tk.Toplevel(self.root)
         forgot_window.title("Forgot Password")
-        forgot_window.geometry("450x350")
+        forgot_window.geometry("450x750")
         forgot_window.resizable(False, False)
         forgot_window.configure(bg=self.colors["light"])
         
@@ -892,38 +894,38 @@ class LoginGUI:
         
         info1 = tk.Label(
             step1_frame,
-            text="Enter your email address to receive a reset token:",
+            text="Enter your phone number to receive SMS reset code:",
             font=("Segoe UI", 10),
             bg=self.colors["white"],
             fg=self.colors["gray"],
         )
         info1.grid(row=0, column=0, sticky="w", pady=(0, 10))
         
-        email_entry = self.create_labeled_entry(step1_frame, "Email Address", row=1)
+        phone_entry = self.create_labeled_entry(step1_frame, "Phone Number", row=1)
         
         send_btn = ModernButton(
             step1_frame,
-            text="SEND RESET TOKEN",
+            text="SEND SMS CODE",
             bg=self.colors["primary"],
             fg=self.colors["white"],
             height=2,
         )
         send_btn.grid(row=3, column=0, sticky="ew", pady=10)
         
-        # Step 2: Token and new password (initially hidden)
+        # Step 2: Code/Token and new password (initially hidden)
         step2_frame = tk.Frame(content, bg=self.colors["white"])
         step2_frame.columnconfigure(0, weight=1)
         
         info2 = tk.Label(
             step2_frame,
-            text="Enter the reset token from your email and your new password:",
+            text="Enter the 6-digit SMS code and your new password:",
             font=("Segoe UI", 10),
             bg=self.colors["white"],
             fg=self.colors["gray"],
         )
         info2.grid(row=0, column=0, sticky="w", pady=(0, 10))
         
-        token_entry = self.create_labeled_entry(step2_frame, "Reset Token", row=1)
+        sms_code_entry = self.create_labeled_entry(step2_frame, "SMS Code (6 digits)", row=1)
         new_pwd_entry = self.create_labeled_entry(step2_frame, "New Password", show="•", row=3)
         confirm_pwd_entry = self.create_labeled_entry(step2_frame, "Confirm New Password", show="•", row=5)
         
@@ -936,27 +938,30 @@ class LoginGUI:
         )
         reset_btn.grid(row=7, column=0, sticky="ew", pady=10)
         
-        def send_reset_token():
-            email = email_entry.get().strip()
-            if not email:
-                messagebox.showerror("Error", "Please enter your email address")
+        def send_sms_code():
+            phone = phone_entry.get().strip()
+            if not phone:
+                messagebox.showerror("Error", "Please enter your phone number")
                 return
             
-            success, message = self.system.initiate_password_reset(email)
-            messagebox.showinfo("Reset Token", message)
+            # Send SMS code directly using phone number
+            success, message = self.system._send_sms_password_reset(phone)
             
             if success:
+                messagebox.showinfo("SMS Sent", message)
                 # Show step 2
                 step2_frame.pack(fill=tk.X, pady=10)
                 send_btn.configure(state="disabled")
+            else:
+                messagebox.showerror("Error", message)
         
         def reset_password():
-            email = email_entry.get().strip()
-            token = token_entry.get().strip()
+            phone = phone_entry.get().strip()
+            sms_code = sms_code_entry.get().strip()
             new_password = new_pwd_entry.get().strip()
             confirm_password = confirm_pwd_entry.get().strip()
             
-            if not all([email, token, new_password, confirm_password]):
+            if not all([phone, sms_code, new_password, confirm_password]):
                 messagebox.showerror("Error", "Please fill in all fields")
                 return
             
@@ -964,7 +969,14 @@ class LoginGUI:
                 messagebox.showerror("Error", "Passwords do not match")
                 return
             
-            success, message = self.system.reset_password_with_token(email, token, new_password)
+            # Verify SMS code and reset password
+            code_valid, msg = self.system._verify_sms_reset_code(phone, sms_code)
+            if not code_valid:
+                messagebox.showerror("Error", msg)
+                return
+            
+            # Find user by phone and reset password
+            success, message = self.system._reset_password_by_phone(phone, new_password)
             
             if success:
                 messagebox.showinfo("Success", message)
@@ -972,7 +984,7 @@ class LoginGUI:
             else:
                 messagebox.showerror("Error", message)
         
-        send_btn.configure(command=send_reset_token)
+        send_btn.configure(command=send_sms_code)
         reset_btn.configure(command=reset_password)
         
         # Close button
